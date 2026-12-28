@@ -53,8 +53,8 @@ dependencies {
 //
 // Requires: cargo, rustup target aarch64-linux-android, cargo-ndk.
 // Skip with: ./gradlew assembleDebug -PskipOrchestrator
-// When skipped or cargo is missing, the app falls back to the legacy ProcessHelper path
-// (see NativeOrchestrator.isAvailable()).
+// A failing cargo build fails the Gradle build. When skipped, the app falls back to the
+// legacy ProcessHelper path (see NativeOrchestrator.isAvailable()).
 // ---------------------------------------------------------------------------
 def orchestratorDir = file('../native/orchestrator')
 def orchestratorLib = file('src/main/jniLibs/arm64-v8a/libwinlator_orchestrator.so')
@@ -75,8 +75,6 @@ tasks.register('buildOrchestrator', Exec) {
     outputs.file(orchestratorLib)
 
     onlyIf { !project.hasProperty('skipOrchestrator') }
-    // Do not fail the whole build if cargo or the NDK is missing; the app has a fallback.
-    ignoreExitValue = true
 }
 
 tasks.matching { it.name.startsWith('merge') && it.name.endsWith('JniLibFolders') }.configureEach {
