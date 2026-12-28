@@ -47,3 +47,38 @@ dependencies {
     implementation 'org.apache.commons:commons-compress:1.28.0'
     implementation 'androidx.lifecycle:lifecycle-process:2.5.1'
 }
+
+// ---------------------------------------------------------------------------
+// Rust orchestrator (native/orchestrator) -> src/main/jniLibs/arm64-v8a
+//
+// Requires: cargo, rustup target aarch64-linux-android, cargo-ndk.
+// Skip with: ./gradlew assembleDebug -PskipOrchestrator
+// When skipped or cargo is missing, the app falls back to the legacy ProcessHelper path
+// (see NativeOrchestrator.isAvailable()).
+// ---------------------------------------------------------------------------
+def orchestratorDir = file('../native/orchestrator')
+def orchestratorLib = file('src/main/jniLibs/arm64-v8a/libwinlator_orchestrator.so')
+
+tasks.register('buildOrchestrator', Exec) {
+    group = 'build'
+    description = 'Builds the Rust orchestrator for arm64-v8a into jniLibs via cargo-ndk.'
+    workingDir orchestratorDir
+    environment 'ANDROID_NDK_HOME', android.ndkDirectory.absolutePath
+    commandLine 'cargo', 'ndk',
+        '-t', 'arm64-v8a',
+        '-P', '26',
+        '-o', file('src/main/jniLibs').absolutePath,
+        'build', '--release'
+
+    inputs.dir(file('../native/orchestrator/src'))
+    inputs.file(file('../native/orchestrator/Cargo.toml'))
+    outputs.file(orchestratorLib)
+
+    onlyIf { !project.hasProperty('skipOrchestrator') }
+    // Do not fail the whole build if cargo or the NDK is missing; the app has a fallback.
+    ignoreExitValue = true
+}
+
+tasks.matching { it.name.startsWith('merge') && it.name.endsWith('JniLibFolders') }.configureEach {
+    dependsOn 'buildOrchestrator'
+}
