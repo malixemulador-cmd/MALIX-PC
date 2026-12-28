@@ -7,6 +7,7 @@ import com.winlator.contentdialog.AudioDriverConfigDialog;
 import com.winlator.core.EnvVars;
 import com.winlator.core.FileUtils;
 import com.winlator.core.ProcessHelper;
+import com.winlator.orchestrator.NativeOrchestrator;
 import com.winlator.xconnector.UnixSocketConfig;
 import com.winlator.xenvironment.EnvironmentComponent;
 
@@ -15,6 +16,7 @@ import java.io.File;
 public class PulseAudioComponent extends EnvironmentComponent {
     private final UnixSocketConfig socketConfig;
     private static int pid = -1;
+    private static boolean nativeRunning = false;
     private float volume = AudioDriverConfigDialog.DEFAULT_VOLUME;
     private byte performanceMode = AudioDriverConfigDialog.DEFAULT_PERFORMANCE_MODE;
     private static final Object lock = new Object();
@@ -27,13 +29,30 @@ public class PulseAudioComponent extends EnvironmentComponent {
     public void start() {
         synchronized (lock) {
             stop();
-            pid = execPulseAudio();
+            Launch launch = prepare();
+            if (NativeOrchestrator.isAvailable()) {
+                NativeOrchestrator.nativeInit(NativeOrchestrator.GROUP_PULSEAUDIO);
+                int rc = NativeOrchestrator.startSingle(NativeOrchestrator.GROUP_PULSEAUDIO,
+                    "pulseaudio", launch.program, launch.args, launch.envVars,
+                    launch.workingDir.getPath(), null);
+                if (rc == NativeOrchestrator.OK) {
+                    nativeRunning = true;
+                    return;
+                }
+            }
+            // Legacy path: used when the native library is missing or the orchestrator failed.
+            pid = ProcessHelper.exec(launch.program+" "+String.join(" ", launch.args),
+                launch.envVars, launch.workingDir);
         }
     }
 
     @Override
     public void stop() {
         synchronized (lock) {
+            if (nativeRunning) {
+                NativeOrchestrator.nativeStop(NativeOrchestrator.GROUP_PULSEAUDIO);
+                nativeRunning = false;
+            }
             if (pid != -1) {
                 Process.killProcess(pid);
                 pid = -1;
@@ -57,7 +76,15 @@ public class PulseAudioComponent extends EnvironmentComponent {
         this.performanceMode = (byte)performanceMode;
     }
 
-    private int execPulseAudio() {
+    /** Everything needed to launch PulseAudio, shared by the native and legacy paths. */
+    private static final class Launch {
+        String program;
+        String[] args;
+        EnvVars envVars;
+        File workingDir;
+    }
+
+    private Launch prepare() {
         Context context = environment.getContext();
         String nativeLibraryDir = context.getApplicationInfo().nativeLibraryDir;
         File workingDir = new File(context.getFilesDir(), "/pulseaudio");
@@ -79,15 +106,19 @@ public class PulseAudioComponent extends EnvironmentComponent {
         envVars.put("HOME", workingDir);
         envVars.put("TMPDIR", environment.getTmpDir());
 
-        String command = nativeLibraryDir+"/libpulseaudio.so";
-        command += " --system=false";
-        command += " --disable-shm=true";
-        command += " --fail=false";
-        command += " -n --file=default.pa";
-        command += " --daemonize=false";
-        command += " --use-pid-file=false";
-        command += " --exit-idle-time=-1";
-
-        return ProcessHelper.exec(command, envVars, workingDir);
+        Launch launch = new Launch();
+        launch.program = nativeLibraryDir+"/libpulseaudio.so";
+        launch.args = new String[] {
+            "--system=false",
+            "--disable-shm=true",
+            "--fail=false",
+            "-n", "--file=default.pa",
+            "--daemonize=false",
+            "--use-pid-file=false",
+            "--exit-idle-time=-1"
+        };
+        launch.envVars = envVars;
+        launch.workingDir = workingDir;
+        return launch;
     }
 }

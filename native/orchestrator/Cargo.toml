@@ -1,0 +1,23 @@
+[package]
+name = "winlator_orchestrator"
+version = "0.1.0"
+edition = "2021"
+description = "Native process orchestrator for the Winlator fork (PulseAudio, box64/wine supervision, CPU affinity)"
+license = "GPL-3.0-only"
+
+[lib]
+name = "winlator_orchestrator"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+libc = "0.2"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Must stay "unwind": the JNI bridge uses catch_unwind so a Rust panic never aborts the JVM.
+panic = "unwind"
+strip = true

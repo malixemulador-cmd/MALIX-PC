@@ -15,6 +15,7 @@ import com.winlator.core.FileUtils;
 import com.winlator.core.GeneralComponents;
 import com.winlator.core.LocaleHelper;
 import com.winlator.core.ProcessHelper;
+import com.winlator.orchestrator.NativeOrchestrator;
 import com.winlator.widget.LogView;
 import com.winlator.xconnector.UnixSocketConfig;
 import com.winlator.xenvironment.EnvironmentComponent;
@@ -26,6 +27,8 @@ import java.util.List;
 public class GuestProgramLauncherComponent extends EnvironmentComponent {
     private String guestExecutable;
     private static int pid = -1;
+    private static boolean nativeRunning = false;
+    private static Thread exitWatcher;
     private EnvVars envVars;
     private String box64Preset = Box64Preset.CONSERVATIVE;
     private Callback<Integer> terminationCallback;
@@ -37,13 +40,34 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             stop();
             extractBox64File();
             copyDefaultBox64RCFile();
-            pid = execGuestProgram();
+            EnvVars launchEnv = buildEnvVars();
+            File rootDir = environment.getRootFS().getRootDir();
+
+            if (NativeOrchestrator.isAvailable()) {
+                NativeOrchestrator.nativeInit(NativeOrchestrator.GROUP_GUEST);
+                String box64 = rootDir+"/usr/local/bin/box64";
+                int rc = NativeOrchestrator.startSingle(NativeOrchestrator.GROUP_GUEST, "guest",
+                    box64, ProcessHelper.splitCommand(guestExecutable), launchEnv, rootDir.getPath(), null);
+                if (rc == NativeOrchestrator.OK) {
+                    nativeRunning = true;
+                    pinGuestToPerformanceCores();
+                    startExitWatcher();
+                    return;
+                }
+            }
+            // Legacy path: used when the native library is missing or the orchestrator failed.
+            pid = execLegacy(launchEnv, rootDir);
         }
     }
 
     @Override
     public void stop() {
         synchronized (lock) {
+            if (nativeRunning) {
+                NativeOrchestrator.nativeStop(NativeOrchestrator.GROUP_GUEST);
+                nativeRunning = false;
+                joinExitWatcher();
+            }
             if (pid != -1) {
                 Process.killProcess(pid);
                 pid = -1;
@@ -83,7 +107,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
         this.box64Preset = box64Preset;
     }
 
-    private int execGuestProgram() {
+    private EnvVars buildEnvVars() {
         RootFS rootFS = environment.getRootFS();
         File rootDir = rootFS.getRootDir();
 
@@ -104,15 +128,79 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
 
         File shmDir = new File(rootDir, "/tmp/shm");
         if (!shmDir.isDirectory()) shmDir.mkdirs();
+        return envVars;
+    }
 
+    /**
+     * Pins the box64 process to the performance cluster. Children created afterwards (wine,
+     * the game) inherit the mask. Children that already exist keep the old mask, and a failure
+     * here is not fatal: the guest still runs, just without the pin.
+     */
+    private void pinGuestToPerformanceCores() {
+        int guestPid = NativeOrchestrator.nativeGetPid(NativeOrchestrator.GROUP_GUEST);
+        if (guestPid > 0) {
+            NativeOrchestrator.nativePinPerformanceCores(guestPid);
+        }
+    }
+
+    private int execLegacy(EnvVars envVars, File rootDir) {
         String command = rootDir+"/usr/local/bin/box64 "+guestExecutable;
-
         return ProcessHelper.exec(command, envVars, rootDir, (status) -> {
             synchronized (lock) {
                 pid = -1;
             }
             if (terminationCallback != null) terminationCallback.call(status);
         });
+    }
+
+    /**
+     * Watches the native guest group and reports termination through the same callback the
+     * legacy path uses. Exits when the group reaches a terminal phase, or when stop() joins it.
+     */
+    private void startExitWatcher() {
+        exitWatcher = new Thread(() -> {
+            while (true) {
+                String status = NativeOrchestrator.nativeStatus(NativeOrchestrator.GROUP_GUEST);
+                if (status.startsWith("exited:")) {
+                    int code = parseExitCode(status);
+                    reportTermination(code);
+                    return;
+                }
+                if (status.equals("stopped") || status.startsWith("error:")) {
+                    reportTermination(-1);
+                    return;
+                }
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "guest-exit-watcher");
+        exitWatcher.setDaemon(true);
+        exitWatcher.start();
+    }
+
+    private void joinExitWatcher() {
+        if (exitWatcher == null) return;
+        try {
+            exitWatcher.join(2000);
+        } catch (InterruptedException ignored) {}
+        exitWatcher = null;
+    }
+
+    private void reportTermination(int status) {
+        if (terminationCallback != null) terminationCallback.call(status);
+    }
+
+    /** Parses "exited:<name>:<code>". Returns -1 when the code is absent or malformed. */
+    private static int parseExitCode(String status) {
+        int last = status.lastIndexOf(':');
+        try {
+            return Integer.parseInt(status.substring(last + 1));
+        } catch (NumberFormatException | StringIndexOutOfBoundsException e) {
+            return -1;
+        }
     }
 
     private void extractBox64File() {
@@ -176,7 +264,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     @Override
     public void onPause() {
         synchronized (lock) {
-            if (pid != -1) {
+            if (pid != -1 || nativeRunning) {
                 List<ProcessHelper.PStat> processes = ProcessHelper.getChildProcesses();
                 for (int i = processes.size()-1; i >= 0; i--) {
                     ProcessHelper.PStat process = processes.get(i);
@@ -191,7 +279,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     @Override
     public void onResume() {
         synchronized (lock) {
-            if (pid != -1) {
+            if (pid != -1 || nativeRunning) {
                 List<ProcessHelper.PStat> processes = ProcessHelper.getChildProcesses();
                 for (int i = 0; i < processes.size(); i++) {
                     ProcessHelper.PStat process = processes.get(i);
