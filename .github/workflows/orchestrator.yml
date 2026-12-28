@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
+        shell: bash
         working-directory: native/orchestrator
     steps:
       - uses: actions/checkout@v4
@@ -37,10 +38,22 @@ jobs:
           workspaces: native/orchestrator
 
       - name: cargo check
-        run: cargo check --all-targets
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          cargo check --all-targets 2>&1 | tee "$GITHUB_WORKSPACE/logs/rust-check.log"
 
       - name: cargo test (host, spawns sleep/sh)
-        run: cargo test --all-targets
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          cargo test --all-targets 2>&1 | tee "$GITHUB_WORKSPACE/logs/rust-test.log"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-host-logs
+          path: logs/
+          if-no-files-found: warn
 
   android:
     name: Android build (cargo-ndk + Gradle)
@@ -48,6 +61,9 @@ jobs:
     needs: rust-host
     env:
       NDK_VERSION: 24.0.8215888
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -56,12 +72,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install NDK and CMake
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "ndk;${NDK_VERSION}" "cmake;3.22.1"
+          mkdir -p logs
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"; fi
+          echo "Using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > logs/sdk-licenses.log 2>&1 || true
+          "$SDKMANAGER" "ndk;${NDK_VERSION}" "cmake;3.22.1" 2>&1 | tee logs/sdk-install.log
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -72,22 +92,29 @@ jobs:
           workspaces: native/orchestrator
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --locked 2>&1 | tee logs/cargo-ndk-install.log
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
       - name: Build debug APK (includes Rust orchestrator)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug --stacktrace 2>&1 | tee logs/gradle-assemble.log
 
       - name: Check orchestrator library is packaged
         run: |
           test -f app/src/main/jniLibs/arm64-v8a/libwinlator_orchestrator.so
-          unzip -l app/build/outputs/apk/debug/*.apk | grep libwinlator_orchestrator.so
+          unzip -l app/build/outputs/apk/debug/*.apk | tee logs/apk-contents.log | grep libwinlator_orchestrator.so
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-logs
+          path: logs/
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: winlator-debug-apk
           path: app/build/outputs/apk/debug/*.apk
